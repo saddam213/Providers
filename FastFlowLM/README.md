@@ -24,7 +24,7 @@ The shim is built against one FastFlowLM commit and ships in the same backend pa
 
 Needs FastFlowLM's own build prerequisites (Visual Studio C++ workload, Rust, Boost and XRT headers under `C:\dev`).
 
-1. Clone FastFlowLM into a `FastFlowLM\` folder here (ignored by git) and check out the tag `v1.0.15`.
+1. Clone FastFlowLM into a `FastFlowLM\` folder here (ignored by git) and check out the tag `v1.0.16`.
 2. Run `FastFlowLM\src\WinSetup.ps1 -InstallPrereqs -NoOgaHipep` once. With VS 2022's CMake 3.31 its Boost step fails on a backslash path; build `.github\windows-deps\boost_program_options` by hand with `-DBOOST_ROOT=C:/dev/boost_1_88_0` and copy the library to `C:\dev\boost_1_88_0\stage\lib`.
 3. Run `build-shim.ps1`, or pass `-FastFlowLMRoot <path>` for a checkout elsewhere.
 

@@ -357,7 +357,7 @@ int flm_model_load_tag(const char* tag, int context_length, flm_model** out) {
     if (tag == nullptr || out == nullptr) return fail(FLM_ERR_ARGUMENT, "tag or out is null");
     *out = nullptr;
     return guarded(FLM_ERR_LOAD, [&]() -> int {
-        std::string config_path = utils::find_model_list();
+        std::string config_path = utils::find_model_list(true);
         if (!std::filesystem::is_regular_file(config_path)) return fail(FLM_ERR_LOAD, "model_list.json not found: " + config_path);
         std::string models_dir = utils::get_models_directory();
         const utils::npu_platform platform = utils::get_device();

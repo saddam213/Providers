@@ -1,0 +1,9 @@
+# upstream checkout and build outputs
+FastFlowLM/
+build/
+run/
+
+# test harness, run output and reports stay local
+harness/
+logs/
+.reports/

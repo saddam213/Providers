@@ -22,10 +22,16 @@ extern "C" {
 #define FLM_ERR_CONTEXT_FULL -4  /* the call would write past the context capacity */
 #define FLM_ERR_UNSUPPORTED -5   /* the engine library exports no such call */
 #define FLM_ERR_BUFFER -6        /* output buffer too small; the needed size is returned in the count argument */
+#define FLM_ERR_CANCELLED -7     /* the caller's cancel callback stopped the call */
 
 typedef struct flm_model flm_model;       /* one loaded model: tokenizer + engine + NPU device */
 typedef struct flm_saved_state flm_saved_state; /* one saved context of one engine */
 typedef struct flm_whisper flm_whisper;         /* one loaded Whisper speech recognition model */
+
+/* Called with each piece of text as it becomes final. */
+typedef void (*flm_text_callback)(const char* text_utf8, void* user);
+/* Polled during a long call; return non-zero to stop it. */
+typedef int (*flm_cancel_callback)(void* user);
 
 /* Text of the last error on the calling thread; never NULL. */
 FLMAPI const char* flm_last_error(void);
@@ -33,7 +39,7 @@ FLMAPI const char* flm_last_error(void);
 /* ---- runtime ------------------------------------------------------------------------------- */
 
 /* Bumped on any change to this surface; a caller built for another value must not use the library. */
-#define FLM_API_VERSION 2
+#define FLM_API_VERSION 3
 FLMAPI int flm_api_version(void);
 
 /* The FastFlowLM version this library was built from, e.g. "1.0.15". The engine libraries beside it must
@@ -117,15 +123,16 @@ typedef struct flm_chat_result {
  *     "sampler": { "top_k": 20, "top_p": 0.95, "min_p": 0, "temperature": 0.7, "seed": 1 },   optional
  *     "parameters": { "reasoning_effort": "low", "img_pre_resize": 2, "image_max_tokens": 280 } optional, per model }
  * Images are PNG, JPEG or WebP files, audio is WAV, FLAC, MP3 or Ogg, both base64 encoded.
- * FLM_ERR_CONTEXT_FULL when the prompt does not fit the context capacity: grow the context and call again. */
-FLMAPI int flm_chat_prefill(flm_model* model, const char* request_json, flm_chat_result* result);
+ * is_cancelled may be NULL; it is polled between the pieces a long prompt is run in.
+ * FLM_ERR_CONTEXT_FULL when the prompt does not fit the context capacity: nothing ran, the context is as it was and
+ *   result->prompt_tokens is the size of the rendered prompt without what its images and audio add. Grow the context
+ *   and call again.
+ * FLM_ERR_CANCELLED and any other error: the context is cleared, a prompt that stops part way can not be continued. */
+FLMAPI int flm_chat_prefill(flm_model* model, const char* request_json, flm_cancel_callback is_cancelled, void* user,
+                            flm_chat_result* result);
 
 /* ---- speech recognition --------------------------------------------------------------------- */
 
-/* Called with each piece of text as it becomes final. */
-typedef void (*flm_text_callback)(const char* text_utf8, void* user);
-/* Polled during a transcription; return non-zero to stop it. */
-typedef int (*flm_cancel_callback)(void* user);
 
 /* Whether the loaded model transcribes speech itself (the r2t2 family): 1 / 0. */
 FLMAPI int flm_transcribe_supported(flm_model* model);
@@ -153,8 +160,9 @@ FLMAPI int flm_context_length(flm_model* model);   /* tokens the engine holds */
 FLMAPI int flm_context_capacity(flm_model* model); /* MAX_L */
 FLMAPI int flm_context_clear(flm_model* model);
 
-/* Drop the rows from `length` on: engine->set_context_length(length). The rows stay in memory and are
- * overwritten by what is run next. FLM_ERR_ARGUMENT when length is past the current length. */
+/* Probe only: drop the rows from `length` on with engine->set_context_length(length). Not every engine supports it
+ * (qwen3.5 refuses, gpt-oss generates garbage afterwards); a conversation is rewound by flm_chat_prefill, which
+ * uses the engine's checkpoint. FLM_ERR_ARGUMENT when length is past the current length. */
 FLMAPI int flm_context_truncate(flm_model* model, int length);
 
 /* Whether this model's engine is on the in place allow list: 1 / 0. The list holds the engines that were

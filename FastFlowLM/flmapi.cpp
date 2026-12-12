@@ -124,52 +124,60 @@ struct flm_whisper {
 
 namespace {
 
-// Family -> the lookup of the engine that family is registered with (FastFlowLM's builtin_backends.cpp).
-// Chosen by family, never by trying each: a lookup is only handed an engine of its own library.
-const flm_state_api* find_state_api(const nlohmann::json& model_info, causal_lm* engine) {
-    typedef const flm_state_api* (*lookup_t)(void*);
-    struct entry_t {
-        const char* family;
-        lookup_t lookup;
-    };
-    static const entry_t entries[] = {
-        {"llama3", llama_npu_state_api},
-        {"deepseek-r1", llama_npu_state_api},
-        {"deepseek-r1-0528", qwen3_npu_state_api},
-        {"qwen2", qwen2_npu_state_api},
-        {"qwen2vl", qwen2vl_npu_state_api},
-        {"qwen3", qwen3_npu_state_api},
-        {"qwen3-it", qwen3_npu_state_api},
-        {"qwen3-tk", qwen3_npu_state_api},
-        {"qwen3vl", qwen3vl_npu_state_api},
-        {"qwen3.5", qwen3_5vl_state_api},
-        {"qwen3.5-dflash2", qwen3_5vl_state_api},
-        {"minicpm-v-4.7", minicpm_v_4_7_state_api},
-        {"minicpm-ocr", minicpm_ocr_state_api},
-        {"minicpm-v-4.7-moe", minicpm_v_4_7_moe_state_api},
-        {"minicpm-v-4.7-bf16", minicpm_v_4_7_bf16_state_api},
-        {"qwen3.6-moe", qwen3_6_moe_state_api},
-        {"qwen3.8-mtp", qwen3_8mtp_state_api},
-        {"qwen3.8-dflash2", qwen3_8mtp_state_api},
-        {"gemma3", gemma_npu_state_api},
-        {"gemma3-text", gemma_text_npu_state_api},
-        {"gemma4e", gemma4e_npu_state_api},
-        {"gemma4e-dflash", gemma4e_dflash_state_api},
-        {"gemma4e-dflash-flash", gemma4e_dflash_flash_state_api},
-        {"gemma4-12b", gemma4_12b_npu_state_api},
-        {"hy-memory", hy_mem_npu_state_api},
-        {"inkling-2", inkling2_npu_state_api},
-        {"inkling-2-dflash2", inkling2_npu_state_api},
-        {"gpt-oss", gpt_oss_npu_state_api},
-        {"lfm2", lfm2_npu_state_api},
-        {"lfm2.5-tk", lfm2_npu_state_api},
-        {"lfm3", lfm3_npu_state_api},
-        {"lfm3-dspark", lfm3_npu_state_api},
-        {"minicpm5", minicpm5_moe_npu_state_api},
-        {"qwen4", qwen4_moe_state_api},
-        {"qwen4-dflash2", qwen4_moe_state_api},
-        {"nanbeige", nanbeige_npu_state_api},
-        {"phi4", phi4_npu_state_api},
+// What is known of a family: the saved-state lookup of the engine it is registered with (FastFlowLM's
+// builtin_backends.cpp) and whether that engine keeps its rows through update_max_length.
+// The state lookup is chosen by family, never by trying each: a lookup is only handed an engine of its own library.
+// In place is true only for a family whose engine was run and kept its rows (harness `survey`, FastFlowLM 1.0.15).
+// It is false for:
+//   gemma4e, gemma4e-dflash, minicpm5, hy-memory         crash in update_max_length
+//   gpt-oss, gemma3-text                                 clear the context
+//   the flash and single-turn families                   fixed context
+//   draft variants (qwen3.5-dflash2, lfm3-dspark, ...)    not run
+struct family_t {
+    const char* family;
+    const flm_state_api* (*state_api)(void*);
+    bool resize_in_place;
+};
+
+const family_t* find_family(const nlohmann::json& model_info) {
+    static const family_t families[] = {
+        {"llama3", llama_npu_state_api, true},
+        {"deepseek-r1", llama_npu_state_api, true},
+        {"deepseek-r1-0528", qwen3_npu_state_api, true},
+        {"qwen2", qwen2_npu_state_api, true},
+        {"qwen2vl", qwen2vl_npu_state_api, true},
+        {"qwen3", qwen3_npu_state_api, true},
+        {"qwen3-it", qwen3_npu_state_api, true},
+        {"qwen3-tk", qwen3_npu_state_api, true},
+        {"qwen3vl", qwen3vl_npu_state_api, true},
+        {"qwen3.5", qwen3_5vl_state_api, true},
+        {"qwen3.5-dflash2", qwen3_5vl_state_api, false},
+        {"minicpm-v-4.7", minicpm_v_4_7_state_api, true},
+        {"minicpm-ocr", minicpm_ocr_state_api, true},
+        {"minicpm-v-4.7-moe", minicpm_v_4_7_moe_state_api, false},
+        {"minicpm-v-4.7-bf16", minicpm_v_4_7_bf16_state_api, true},
+        {"qwen3.6-moe", qwen3_6_moe_state_api, true},
+        {"qwen3.8-mtp", qwen3_8mtp_state_api, true},
+        {"qwen3.8-dflash2", qwen3_8mtp_state_api, false},
+        {"gemma3", gemma_npu_state_api, true},
+        {"gemma3-text", gemma_text_npu_state_api, false},
+        {"gemma4e", gemma4e_npu_state_api, false},
+        {"gemma4e-dflash", gemma4e_dflash_state_api, false},
+        {"gemma4e-dflash-flash", gemma4e_dflash_flash_state_api, false},
+        {"gemma4-12b", gemma4_12b_npu_state_api, true},
+        {"hy-memory", hy_mem_npu_state_api, false},
+        {"inkling-2", inkling2_npu_state_api, true},
+        {"inkling-2-dflash2", inkling2_npu_state_api, false},
+        {"gpt-oss", gpt_oss_npu_state_api, false},
+        {"lfm2", lfm2_npu_state_api, true},
+        {"lfm2.5-tk", lfm2_npu_state_api, true},
+        {"lfm3", lfm3_npu_state_api, true},
+        {"lfm3-dspark", lfm3_npu_state_api, false},
+        {"minicpm5", minicpm5_moe_npu_state_api, false},
+        {"qwen4", qwen4_moe_state_api, true},
+        {"qwen4-dflash2", qwen4_moe_state_api, false},
+        {"nanbeige", nanbeige_npu_state_api, true},
+        {"phi4", phi4_npu_state_api, true},
     };
     std::string family;
     try {
@@ -177,63 +185,42 @@ const flm_state_api* find_state_api(const nlohmann::json& model_info, causal_lm*
     } catch (...) {
         return nullptr;
     }
-    for (const entry_t& entry : entries) {
-        if (family == entry.family) return entry.lookup(engine);
+    for (const family_t& entry : families) {
+        if (family == entry.family) return &entry;
     }
     return nullptr;
 }
 
-// The in place resize allow list: families whose engine was run (commit 6e871974) and kept
-// its rows through update_max_length. A family is listed with the engine it shares only when that engine was run.
-// Not listed, and why:
-//   gemma4e, gemma4e-dflash, minicpm5, hy-memory         crash in update_max_length
-//   gpt-oss, gemma3-text                                 clear the context
-//   the flash and single-turn families                   fixed context
-//   draft variants (qwen3.5-dflash2, lfm3-dspark, ...)    not run
-bool resize_in_place_allowed(const nlohmann::json& model_info) {
-    static const char* const families[] = {
-        // qwen3_npu
-        "qwen3", "qwen3-it", "qwen3-tk", "deepseek-r1-0528",
-        // one engine each
-        "qwen3.5", "qwen3.6-moe", "qwen3.8-mtp", "qwen4", "gemma4-12b", "inkling-2", "lfm3",
-        // run, but families TensorStack does not use
-        "llama3", "deepseek-r1", "lfm2", "lfm2.5-tk", "qwen2", "qwen2vl", "qwen3vl", "phi4", "nanbeige", "gemma3",
-        "minicpm-ocr", "minicpm-v-4.7", "minicpm-v-4.7-bf16",
-    };
-    std::string family;
-    try {
-        family = model_info.at("details").at("family").get<std::string>();
-    } catch (...) {
-        return false;
-    }
-    for (const char* allowed : families) {
-        if (family == allowed) return true;
-    }
-    return false;
+const flm_state_api* find_state_api(const nlohmann::json& model_info, causal_lm* engine) {
+    const family_t* family = find_family(model_info);
+    return family != nullptr ? family->state_api(engine) : nullptr;
 }
 
-// The files whose absence makes flm call exit(1) while loading; checked here so the caller gets an error instead.
-bool check_model_files(const std::string& model_path, std::string& problem) {
+// Names the first of the files that is missing from a model folder. flm calls exit(1) for a missing file while
+// loading; checked first so the caller gets an error instead.
+bool find_missing_file(const std::string& model_path, std::initializer_list<const char*> names, std::string& problem) {
     namespace fs = std::filesystem;
     std::error_code ec;
     if (!fs::is_directory(model_path, ec)) {
         problem = "Model folder not found: " + model_path;
-        return false;
+        return true;
     }
+    for (const char* name : names) {
+        if (!fs::is_regular_file(fs::path(model_path) / name, ec)) {
+            problem = "Missing " + (fs::path(model_path) / name).string();
+            return true;
+        }
+    }
+    return false;
+}
+
+// The files and tokenizer settings a language model needs, flm exits without them.
+bool check_model_files(const std::string& model_path, std::string& problem) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (find_missing_file(model_path, {"tokenizer_config.json", "tokenizer.json", "config.json"}, problem)) return false;
     const fs::path root(model_path);
     const fs::path config = root / "tokenizer_config.json";
-    if (!fs::is_regular_file(config, ec)) {
-        problem = "Missing " + config.string();
-        return false;
-    }
-    if (!fs::is_regular_file(root / "tokenizer.json", ec)) {
-        problem = "Missing " + (root / "tokenizer.json").string();
-        return false;
-    }
-    if (!fs::is_regular_file(root / "config.json", ec)) {
-        problem = "Missing " + (root / "config.json").string();
-        return false;
-    }
     try {
         std::ifstream stream(config, std::ios::in | std::ios::binary);
         const nlohmann::json parsed = nlohmann::json::parse(stream);
@@ -331,23 +318,6 @@ int find_trimmed_tail(const std::vector<int>& history, const std::vector<int>& r
         if (std::equal(rendered.end() - trimmed - window, rendered.end() - trimmed, history.end() - window)) return trimmed;
     }
     return 0;
-}
-
-// The files whose absence makes Whisper call exit(1) while loading.
-bool check_whisper_files(const std::string& model_path, std::string& problem) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    if (!fs::is_directory(model_path, ec)) {
-        problem = "Model folder not found: " + model_path;
-        return false;
-    }
-    for (const char* name : {"config.json", "tokenizer.json", "tokenizer_config.json", "model.q4nx"}) {
-        if (!fs::is_regular_file(fs::path(model_path) / name, ec)) {
-            problem = "Missing " + (fs::path(model_path) / name).string();
-            return false;
-        }
-    }
-    return true;
 }
 
 } // namespace
@@ -526,6 +496,7 @@ int flm_decode(flm_model* model, int32_t id, const uint16_t** logits, int* n_log
         return publish_logits(model, std::move(row), logits, n_logits);
     });
 }
+
 int flm_context_length(flm_model* model) {
     if (model == nullptr) return fail(FLM_ERR_ARGUMENT, "model is null");
     return guarded(FLM_ERR_ENGINE, [&]() -> int { return model->engine()->get_current_context_length(); });
@@ -567,7 +538,10 @@ int flm_context_truncate(flm_model* model, int length) {
 
 int flm_context_resize_supported(flm_model* model) {
     if (model == nullptr) return 0;
-    return guarded(0, [&]() -> int { return resize_in_place_allowed(model->model_info) ? 1 : 0; });
+    return guarded(0, [&]() -> int {
+        const family_t* family = find_family(model->model_info);
+        return family != nullptr && family->resize_in_place ? 1 : 0;
+    });
 }
 
 int flm_context_resize_unchecked(flm_model* model, int max_l) {
@@ -702,7 +676,7 @@ void flm_state_free(flm_saved_state* state) {
     delete state;
 }
 
-int flm_chat_prefill(flm_model* model, const char* request_json, flm_chat_result* result) {
+int flm_chat_prefill(flm_model* model, const char* request_json, flm_cancel_callback is_cancelled, void* user, flm_chat_result* result) {
     if (model == nullptr || request_json == nullptr || result == nullptr) return fail(FLM_ERR_ARGUMENT, "null argument");
     *result = flm_chat_result{};
     result->first_token = -1;
@@ -752,10 +726,26 @@ int flm_chat_prefill(flm_model* model, const char* request_json, flm_chat_result
         input.tools = tools;
         model->logits = buffer<bf16>();
         model->preamble.clear();
-        if (!frontend.insert(meta, input, [] { return false; })) {
+        bool accepted = false;
+        try {
+            accepted = frontend.insert(meta, input, [&] { return is_cancelled != nullptr && is_cancelled(user) != 0; });
+        } catch (...) {
+            flm_context_clear(model);
+            throw;
+        }
+        if (!accepted) {
             model->restore_valid = false;
+            const bool cancelled = meta.stop_reason == CANCEL_DETECTED;
             const std::string message = meta.error_message.empty() ? std::string("The prompt was not accepted") : meta.error_message;
-            return fail(message.find("does not fit") != std::string::npos ? FLM_ERR_CONTEXT_FULL : FLM_ERR_ENGINE, message);
+            if (!cancelled && message.find("does not fit") != std::string::npos) {
+                // Refused before anything ran: the context is as it was. The size of the rendered prompt, without
+                // what its images and audio add, tells the caller how far to grow.
+                result->prompt_tokens = static_cast<int>(model->tokenizer()->encode(frontend.apply_chat_template(request["messages"], tools, false)).size());
+                return fail(FLM_ERR_CONTEXT_FULL, message);
+            }
+            // Stopped part way: the engine holds part of a prompt its history does not describe
+            flm_context_clear(model);
+            return cancelled ? fail(FLM_ERR_CANCELLED, "The prompt was cancelled") : fail(FLM_ERR_ENGINE, message);
         }
         model->chat_mode = true;
         model->restore_valid = true;
@@ -763,8 +753,7 @@ int flm_chat_prefill(flm_model* model, const char* request_json, flm_chat_result
         // The tokens the frontend left for the start of generation are run here
         causal_lm* engine = model->engine();
         std::vector<int>& history = member(frontend, &Access::token_history);
-        nlohmann::ordered_json messages = request["messages"];
-        const std::vector<int> rendered = model->tokenizer()->encode(frontend.apply_chat_template(messages, tools, false));
+        const std::vector<int> rendered = model->tokenizer()->encode(frontend.apply_chat_template(request["messages"], tools, false));
         const int trimmed = find_trimmed_tail(history, rendered);
         if (trimmed > 0) {
             if (static_cast<uint32_t>(engine->get_current_context_length() + trimmed) >= model->max_l())
@@ -835,7 +824,7 @@ int flm_whisper_load(const char* model_path, const char* model_info_json, flm_wh
     *out = nullptr;
     return guarded(FLM_ERR_LOAD, [&]() -> int {
         std::string problem;
-        if (!check_whisper_files(model_path, problem)) return fail(FLM_ERR_LOAD, problem);
+        if (find_missing_file(model_path, {"config.json", "tokenizer.json", "tokenizer_config.json", "model.q4nx"}, problem)) return fail(FLM_ERR_LOAD, problem);
         auto handle = std::make_unique<flm_whisper>();
         handle->engine = std::make_unique<Whisper>(utils::require_npu_device(nullptr, "performance"));
         handle->engine->load_model(model_path, nlohmann::ordered_json::parse(model_info_json), false);

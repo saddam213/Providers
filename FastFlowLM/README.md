@@ -1,6 +1,13 @@
 # FastFlowLM shim
 
-`flmapi.dll`: a C interface over the [FastFlowLM](https://github.com/FastFlowLM/FastFlowLM) engine for AMD XDNA2 NPUs. Tokens in, logits out, with context and saved-state control, instead of FastFlowLM's HTTP server. The .NET side is in `TensorStack.FastFlowLM`.
+`flmapi.dll`: a C interface over the [FastFlowLM](https://github.com/FastFlowLM/FastFlowLM) engine for AMD XDNA2 NPUs, used in place of FastFlowLM's executable and HTTP server. The .NET side is in `TensorStack.FastFlowLM`.
+
+What it gives a caller:
+
+- **Chat**: `flm_chat_prefill` renders a conversation with the model's own chat template, prepares its images and audio and runs the part the context does not hold yet. The response is then generated a token at a time with `flm_decode`, which returns the logits, so the sampler and the output parsing are the caller's.
+- **Context**: capacity, growth in place or by saved state (below), clear.
+- **Speech recognition**: `flm_whisper_*` for Whisper models, `flm_transcribe` for models that transcribe speech themselves, whole clip or in steps with the text reported as it becomes final.
+- **Raw tokens**: `flm_tokenize`, `flm_prefill` for callers that format prompts themselves (text only).
 
 The shim is built against one FastFlowLM commit and ships in the same backend package as that commit's engine DLLs. They must not be mixed: the engine DLLs are prebuilt against FastFlowLM's `causal_lm` class, and a shim from another commit crashes on the first decode.
 

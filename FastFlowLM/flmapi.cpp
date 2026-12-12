@@ -7,6 +7,8 @@
 #include "AutoModel/automodel.hpp"
 #include "AutoModel/model_backend.hpp"
 #include "AutoModel/model_frontend.hpp"
+#include "AutoModel/modeling_qwen3_asr.hpp"
+#include "whisper/modeling_whisper.hpp"
 #include "flm_state_api.h"
 #include "model_list.hpp"
 #include "utils/npu_platform.hpp"
@@ -17,6 +19,8 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <optional>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -68,6 +72,8 @@ struct Access : AutoModel {
     using AutoModel::bos_token_id;
     using AutoModel::chat_tmpl;
     using AutoModel::eos_token_ids;
+    using AutoModel::history_media_;
+    using AutoModel::last_token;
     using AutoModel::is_model_loaded;
     using AutoModel::lm_engine;
     using AutoModel::MAX_L;
@@ -91,6 +97,9 @@ struct flm_model {
     int max_prefill_len = 0;
     const flm_state_api* state_api = nullptr;
     buffer<bf16> logits; // the row the last prefill / decode returned
+    std::vector<int32_t> preamble; // the tokens flm_chat_prefill ran after the prompt
+    bool chat_mode = false;        // FastFlowLM tracks the conversation: flm_decode keeps its history in step
+    bool restore_valid = false;    // the engine checkpoint belongs to the conversation FastFlowLM tracks
 
     AutoModel& model() { return *frontend; }
     causal_lm* engine() { return member(model(), &Access::lm_engine); }
@@ -102,6 +111,15 @@ struct flm_model {
 struct flm_saved_state {
     const flm_state_api* api = nullptr;
     flm_state* state = nullptr;
+    // What FastFlowLM tracked of the conversation when the state was read, put back with it
+    std::vector<int> history;
+    std::optional<std::vector<prompt_media_t>> media;
+    uint32_t total_tokens = 0;
+    bool chat_mode = false;
+};
+
+struct flm_whisper {
+    std::unique_ptr<Whisper> engine;
 };
 
 namespace {
@@ -249,6 +267,9 @@ int finish_load(std::unique_ptr<flm_model> handle, int context_length, flm_model
     flm_rt::device* device = prepare_backend_device(traits, [] { return utils::require_npu_device(nullptr, "performance"); });
     handle->frontend = flm::frontend::FrontendRegistry::instance().create(
         family, device, handle->model_info.value("frontend_provider", ""));
+    // No prefix slots: they keep copies of whole contexts in host memory. The conversation is resumed from the
+    // engine's own checkpoint, and the caller moves it with flm_state_save / flm_state_load.
+    handle->frontend->set_prefix_limits(-1, 0);
     handle->frontend->load_model(handle->model_path, handle->model_info, context_length > 0 ? context_length : -1, false, "");
     if (handle->engine() == nullptr) return fail(FLM_ERR_LOAD, "The model loaded without an engine");
     try {
@@ -297,6 +318,36 @@ int publish_logits(flm_model* model, buffer<bf16>&& row, const uint16_t** logits
     if (logits != nullptr) *logits = reinterpret_cast<const uint16_t*>(model->logits.data());
     if (n_logits != nullptr) *n_logits = static_cast<int>(model->logits.size());
     return FLM_OK;
+}
+
+// Some frontends leave the last tokens of the rendered prompt out of the prefill and feed them when generation
+// starts (a thinking preamble). Returns how many: the rendered prompt minus that many tokens ends as the history does.
+int find_trimmed_tail(const std::vector<int>& history, const std::vector<int>& rendered) {
+    const int rendered_size = static_cast<int>(rendered.size());
+    const int history_size = static_cast<int>(history.size());
+    for (int trimmed = 0; trimmed <= 8; trimmed++) {
+        const int window = std::min({6, rendered_size - trimmed, history_size});
+        if (window <= 0) break;
+        if (std::equal(rendered.end() - trimmed - window, rendered.end() - trimmed, history.end() - window)) return trimmed;
+    }
+    return 0;
+}
+
+// The files whose absence makes Whisper call exit(1) while loading.
+bool check_whisper_files(const std::string& model_path, std::string& problem) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(model_path, ec)) {
+        problem = "Model folder not found: " + model_path;
+        return false;
+    }
+    for (const char* name : {"config.json", "tokenizer.json", "tokenizer_config.json", "model.q4nx"}) {
+        if (!fs::is_regular_file(fs::path(model_path) / name, ec)) {
+            problem = "Missing " + (fs::path(model_path) / name).string();
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -454,6 +505,8 @@ int flm_prefill(flm_model* model, const int32_t* ids, int n, const uint16_t** lo
                 if (i == chunks - 1) row = std::move(chunk_row);
             }
         }
+        model->chat_mode = false;
+        model->restore_valid = false;
         return publish_logits(model, std::move(row), logits, n_logits);
     });
 }
@@ -465,10 +518,14 @@ int flm_decode(flm_model* model, int32_t id, const uint16_t** logits, int* n_log
         const int held = engine->get_current_context_length();
         if (static_cast<uint32_t>(held) >= model->max_l())
             return fail(FLM_ERR_CONTEXT_FULL, "The context is full at " + std::to_string(held) + " tokens");
-        return publish_logits(model, engine->forward(id), logits, n_logits);
+        buffer<bf16> row = engine->forward(id);
+        if (model->chat_mode) {
+            member(model->model(), &Access::token_history).push_back(id);
+            member(model->model(), &Access::total_tokens)++;
+        }
+        return publish_logits(model, std::move(row), logits, n_logits);
     });
 }
-
 int flm_context_length(flm_model* model) {
     if (model == nullptr) return fail(FLM_ERR_ARGUMENT, "model is null");
     return guarded(FLM_ERR_ENGINE, [&]() -> int { return model->engine()->get_current_context_length(); });
@@ -482,10 +539,11 @@ int flm_context_capacity(flm_model* model) {
 int flm_context_clear(flm_model* model) {
     if (model == nullptr) return fail(FLM_ERR_ARGUMENT, "model is null");
     return guarded(FLM_ERR_ENGINE, [&]() -> int {
-        model->engine()->clear_context();
-        member(model->model(), &Access::total_tokens) = 0;
-        member(model->model(), &Access::token_history).clear();
-        member(model->model(), &Access::checkpoint_his).clear();
+        // AutoModel::clear_context: the engine, the tracked history and the sampler penalties
+        model->model().clear_context();
+        model->logits = buffer<bf16>();
+        model->chat_mode = false;
+        model->restore_valid = false;
         return FLM_OK;
     });
 }
@@ -521,6 +579,8 @@ int flm_context_resize_unchecked(flm_model* model, int max_l) {
                                               std::to_string(model->max_l()));
         model->engine()->update_max_length(static_cast<uint32_t>(max_l));
         model->max_l() = static_cast<uint32_t>(max_l);
+        // Whether an engine checkpoint survives the resize is not known: the next prompt does not go back to it
+        model->restore_valid = false;
         return FLM_OK;
     });
 }
@@ -538,6 +598,8 @@ int flm_engine_recreate(flm_model* model, int max_l) {
     return guarded(FLM_ERR_LOAD, [&]() -> int {
         // load_model returns early for the model it already holds; unmark it so the backend is torn down and built again.
         model->logits = buffer<bf16>();
+        model->chat_mode = false;
+        model->restore_valid = false;
         member(model->model(), &Access::is_model_loaded) = false;
         model->frontend->load_model(model->model_path, model->model_info, max_l, false, "");
         if (model->engine() == nullptr) return fail(FLM_ERR_LOAD, "The model reloaded without an engine");
@@ -586,7 +648,14 @@ int flm_state_save(flm_model* model, int from, flm_saved_state** out) {
             api->state_free(state);
             return fail(FLM_ERR_ENGINE, "state_read failed");
         }
-        *out = new flm_saved_state{api, state};
+        flm_saved_state* saved = new flm_saved_state();
+        saved->api = api;
+        saved->state = state;
+        saved->history = member(model->model(), &Access::token_history);
+        saved->media = member(model->model(), &Access::history_media_);
+        saved->total_tokens = member(model->model(), &Access::total_tokens);
+        saved->chat_mode = model->chat_mode;
+        *out = saved;
         return length;
     });
 }
@@ -597,6 +666,14 @@ int flm_state_load(flm_model* model, const flm_saved_state* state) {
     return guarded(FLM_ERR_ENGINE, [&]() -> int {
         const int length = model->state_api->state_write(model->engine(), state->state);
         if (length < 0) return fail(FLM_ERR_ENGINE, "state_write refused the state");
+        // The conversation FastFlowLM tracked goes back with the rows, its checkpoint does not
+        member(model->model(), &Access::token_history) = state->history;
+        member(model->model(), &Access::history_media_) = state->media;
+        member(model->model(), &Access::total_tokens) = state->total_tokens;
+        member(model->model(), &Access::checkpoint_his).clear();
+        model->chat_mode = state->chat_mode;
+        model->restore_valid = false;
+        model->logits = buffer<bf16>();
         return length;
     });
 }
@@ -623,6 +700,168 @@ void flm_state_free(flm_saved_state* state) {
     } catch (...) {
     }
     delete state;
+}
+
+int flm_chat_prefill(flm_model* model, const char* request_json, flm_chat_result* result) {
+    if (model == nullptr || request_json == nullptr || result == nullptr) return fail(FLM_ERR_ARGUMENT, "null argument");
+    *result = flm_chat_result{};
+    result->first_token = -1;
+    return guarded(FLM_ERR_ENGINE, [&]() -> int {
+        AutoModel& frontend = model->model();
+        nlohmann::ordered_json request = nlohmann::ordered_json::parse(request_json);
+        if (!request.contains("messages") || !request["messages"].is_array() || request["messages"].empty())
+            return fail(FLM_ERR_ARGUMENT, "The request has no messages");
+        const nlohmann::ordered_json tools = request.contains("tools") && request["tools"].is_array() && !request["tools"].empty()
+                                                 ? request["tools"]
+                                                 : nlohmann::ordered_json::object();
+
+        // Settings of the model
+        if (request.contains("thinking") && request["thinking"].is_boolean())
+            frontend.configure_parameter(std::string("enable_think"), std::any(request["thinking"].get<bool>()));
+        if (request.contains("parameters") && request["parameters"].is_object()) {
+            for (const auto& [name, value] : request["parameters"].items()) {
+                if (value.is_boolean()) frontend.configure_parameter(name, std::any(value.get<bool>()));
+                else if (value.is_number_integer()) frontend.configure_parameter(name, std::any(value.get<int>()));
+                else if (value.is_number_float()) frontend.configure_parameter(name, std::any(value.get<float>()));
+                else if (value.is_string()) frontend.configure_parameter(name, std::any(value.get<std::string>()));
+            }
+        }
+
+        // The sampler, FastFlowLM draws the first response token when it feeds no preamble
+        if (request.contains("sampler") && request["sampler"].is_object()) {
+            const auto& sampler = request["sampler"];
+            const float temperature = sampler.value("temperature", 0.7f);
+            if (temperature <= 0.0f) {
+                frontend.set_topk(1);
+            } else {
+                frontend.set_topk(sampler.value("top_k", 20));
+                frontend.set_topp(sampler.value("top_p", 0.95f));
+                frontend.set_minp(sampler.value("min_p", 0.0f));
+                frontend.set_temperature(temperature);
+            }
+            const long long seed = sampler.value("seed", -1LL);
+            if (seed > 0) frontend.set_seed(static_cast<uint64_t>(seed));
+        }
+
+        // Prompt: template, media and prefill are the frontend's own
+        chat_meta_info_t meta;
+        meta.max_prefill_len = model->max_prefill_len;
+        meta.restore_allowed = model->restore_valid;
+        lm_uniform_input_t input;
+        input.messages = request["messages"];
+        input.tools = tools;
+        model->logits = buffer<bf16>();
+        model->preamble.clear();
+        if (!frontend.insert(meta, input, [] { return false; })) {
+            model->restore_valid = false;
+            const std::string message = meta.error_message.empty() ? std::string("The prompt was not accepted") : meta.error_message;
+            return fail(message.find("does not fit") != std::string::npos ? FLM_ERR_CONTEXT_FULL : FLM_ERR_ENGINE, message);
+        }
+        model->chat_mode = true;
+        model->restore_valid = true;
+
+        // The tokens the frontend left for the start of generation are run here
+        causal_lm* engine = model->engine();
+        std::vector<int>& history = member(frontend, &Access::token_history);
+        nlohmann::ordered_json messages = request["messages"];
+        const std::vector<int> rendered = model->tokenizer()->encode(frontend.apply_chat_template(messages, tools, false));
+        const int trimmed = find_trimmed_tail(history, rendered);
+        if (trimmed > 0) {
+            if (static_cast<uint32_t>(engine->get_current_context_length() + trimmed) >= model->max_l())
+                return fail(FLM_ERR_CONTEXT_FULL, "The prompt does not fit in the context length of " + std::to_string(model->max_l()) + " tokens");
+            std::vector<int> preamble(rendered.end() - trimmed, rendered.end());
+            buffer<bf16> row = engine->prefill(preamble, nullptr);
+            history.insert(history.end(), preamble.begin(), preamble.end());
+            member(frontend, &Access::total_tokens) += static_cast<uint32_t>(trimmed);
+            model->preamble.assign(preamble.begin(), preamble.end());
+            publish_logits(model, std::move(row), &result->logits, &result->logit_count);
+            result->preamble = model->preamble.data();
+            result->preamble_count = trimmed;
+        } else {
+            result->first_token = member(frontend, &Access::last_token);
+            // A template that opens the thinking block itself leaves the response to start inside it
+            const size_t tail = std::min<size_t>(rendered.size(), 8);
+            const std::string text = model->tokenizer()->decode(std::vector<int>(rendered.end() - tail, rendered.end()));
+            const size_t opened = text.rfind("<think>");
+            const size_t closed = text.rfind("</think>");
+            result->thinking_open = opened != std::string::npos && (closed == std::string::npos || closed < opened) ? 1 : 0;
+        }
+
+        result->prompt_tokens = meta.prompt_tokens;
+        result->cached_tokens = meta.cached_prompt_tokens;
+        result->context_length = engine->get_current_context_length();
+        return FLM_OK;
+    });
+}
+
+int flm_transcribe_supported(flm_model* model) {
+    return model != nullptr && dynamic_cast<Qwen3_ASR*>(model->frontend.get()) != nullptr ? 1 : 0;
+}
+
+int flm_transcribe(flm_model* model, const uint8_t* audio, int audio_bytes, const char* language, const char* context,
+                   int chunk_ms, flm_text_callback on_text, flm_cancel_callback is_cancelled, void* user,
+                   char* text, int* count) {
+    if (model == nullptr || audio == nullptr || audio_bytes <= 0) return fail(FLM_ERR_ARGUMENT, "bad argument");
+    Qwen3_ASR* recognizer = dynamic_cast<Qwen3_ASR*>(model->frontend.get());
+    if (recognizer == nullptr) return fail(FLM_ERR_UNSUPPORTED, "The model does not transcribe speech");
+    return guarded(FLM_ERR_ENGINE, [&]() -> int {
+        const std::vector<uint8_t> bytes(audio, audio + audio_bytes);
+        const std::string language_name = language != nullptr ? language : "";
+        const std::string hot_words = context != nullptr ? context : "";
+        const auto cancelled = [&] { return is_cancelled != nullptr && is_cancelled(user) != 0; };
+        chat_meta_info_t meta;
+        meta.max_prefill_len = model->max_prefill_len;
+        std::string detected_language;
+        double duration = 0;
+        std::string transcript;
+        model->chat_mode = false;
+        model->restore_valid = false;
+        if (chunk_ms > 0) {
+            // The look-ahead and the number of tokens that may still change are FastFlowLM's own defaults
+            transcript = recognizer->transcribe_streaming(meta, bytes, language_name, hot_words, chunk_ms, 160, 1,
+                [&](const std::string& piece) { if (on_text != nullptr) on_text(piece.c_str(), user); },
+                detected_language, duration, cancelled);
+        } else {
+            std::ostringstream sink;
+            transcript = recognizer->transcribe(meta, bytes, language_name, hot_words, 8192, sink, detected_language, duration, cancelled);
+            if (on_text != nullptr) on_text(transcript.c_str(), user);
+        }
+        return copy_out(transcript, text, count);
+    });
+}
+
+int flm_whisper_load(const char* model_path, const char* model_info_json, flm_whisper** out) {
+    if (model_path == nullptr || model_info_json == nullptr || out == nullptr) return fail(FLM_ERR_ARGUMENT, "null argument");
+    *out = nullptr;
+    return guarded(FLM_ERR_LOAD, [&]() -> int {
+        std::string problem;
+        if (!check_whisper_files(model_path, problem)) return fail(FLM_ERR_LOAD, problem);
+        auto handle = std::make_unique<flm_whisper>();
+        handle->engine = std::make_unique<Whisper>(utils::require_npu_device(nullptr, "performance"));
+        handle->engine->load_model(model_path, nlohmann::ordered_json::parse(model_info_json), false);
+        *out = handle.release();
+        return FLM_OK;
+    });
+}
+
+void flm_whisper_free(flm_whisper* whisper) {
+    try {
+        delete whisper;
+    } catch (...) {
+    }
+}
+
+int flm_whisper_transcribe(flm_whisper* whisper, const uint8_t* audio, int audio_bytes, const char* language,
+                           const char* prompt, int timestamps, char* text, int* count) {
+    if (whisper == nullptr || audio == nullptr || audio_bytes <= 0) return fail(FLM_ERR_ARGUMENT, "bad argument");
+    return guarded(FLM_ERR_ENGINE, [&]() -> int {
+        std::vector<uint8_t> bytes(audio, audio + audio_bytes);
+        if (!whisper->engine->load_audio(bytes)) return fail(FLM_ERR_ARGUMENT, "The audio could not be read");
+        std::ostringstream sink;
+        const auto transcript = whisper->engine->generate(Whisper::e_transcribe, true, timestamps != 0, sink,
+                                                          language != nullptr ? language : "", prompt != nullptr ? prompt : "");
+        return copy_out(transcript.first, text, count);
+    });
 }
 
 } // extern "C"

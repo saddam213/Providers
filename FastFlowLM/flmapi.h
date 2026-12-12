@@ -25,6 +25,7 @@ extern "C" {
 
 typedef struct flm_model flm_model;       /* one loaded model: tokenizer + engine + NPU device */
 typedef struct flm_saved_state flm_saved_state; /* one saved context of one engine */
+typedef struct flm_whisper flm_whisper;         /* one loaded Whisper speech recognition model */
 
 /* Text of the last error on the calling thread; never NULL. */
 FLMAPI const char* flm_last_error(void);
@@ -32,7 +33,7 @@ FLMAPI const char* flm_last_error(void);
 /* ---- runtime ------------------------------------------------------------------------------- */
 
 /* Bumped on any change to this surface; a caller built for another value must not use the library. */
-#define FLM_API_VERSION 1
+#define FLM_API_VERSION 2
 FLMAPI int flm_api_version(void);
 
 /* The FastFlowLM version this library was built from, e.g. "1.0.15". The engine libraries beside it must
@@ -84,6 +85,67 @@ FLMAPI int flm_prefill(flm_model* model, const int32_t* ids, int n, const uint16
 
 /* One forward step. Same logits rule. */
 FLMAPI int flm_decode(flm_model* model, int32_t id, const uint16_t** logits, int* n_logits);
+
+/* ---- chat prompt ---------------------------------------------------------------------------- */
+
+/* What flm_chat_prefill left for the caller to continue from. Exactly one of the two is given:
+ *  - logits: the bf16 row of the last token the engine ran, when FastFlowLM feeds tokens of its own after the
+ *    prompt (a thinking preamble). Those tokens are in `preamble`; they were run and belong to the response.
+ *  - first_token: the first response token, sampled by FastFlowLM with the request's sampler settings, when the
+ *    prompt ends where the response starts. It has not been run: pass it to flm_decode.
+ * The pointers are valid until the next call on the model. */
+typedef struct flm_chat_result {
+    int32_t prompt_tokens;    /* tokens of the whole prompt, images and audio included */
+    int32_t cached_tokens;    /* of those, tokens the context already held */
+    int32_t context_length;   /* tokens the engine holds now */
+    int32_t first_token;      /* -1 when logits are given */
+    int32_t preamble_count;
+    int32_t logit_count;      /* 0 when first_token is given */
+    int32_t thinking_open;    /* 1 when the prompt itself ends inside an opened <think> block: the response starts as reasoning */
+    const int32_t* preamble;
+    const uint16_t* logits;
+} flm_chat_result;
+
+/* Render a conversation with the model's own chat template, prepare its images and audio, and run the part the
+ * context does not hold yet. FastFlowLM keeps the conversation between calls: a prompt that continues the previous
+ * one only runs what is new, anything else starts again. After this call the response is generated with flm_decode.
+ * request_json:
+ *   { "messages": [ { "role": "user", "content": "...", "images": ["<base64>"], "audios": ["<base64>"] },
+ *                   { "role": "assistant", "content": "...", "tool_calls": [...] }, { "role": "tool", "content": "..." } ],
+ *     "tools": [ ...OpenAI style tool definitions... ],          optional
+ *     "thinking": true,                                          optional, models with a thinking switch
+ *     "sampler": { "top_k": 20, "top_p": 0.95, "min_p": 0, "temperature": 0.7, "seed": 1 },   optional
+ *     "parameters": { "reasoning_effort": "low", "img_pre_resize": 2, "image_max_tokens": 280 } optional, per model }
+ * Images are PNG, JPEG or WebP files, audio is WAV, FLAC, MP3 or Ogg, both base64 encoded.
+ * FLM_ERR_CONTEXT_FULL when the prompt does not fit the context capacity: grow the context and call again. */
+FLMAPI int flm_chat_prefill(flm_model* model, const char* request_json, flm_chat_result* result);
+
+/* ---- speech recognition --------------------------------------------------------------------- */
+
+/* Called with each piece of text as it becomes final. */
+typedef void (*flm_text_callback)(const char* text_utf8, void* user);
+/* Polled during a transcription; return non-zero to stop it. */
+typedef int (*flm_cancel_callback)(void* user);
+
+/* Whether the loaded model transcribes speech itself (the r2t2 family): 1 / 0. */
+FLMAPI int flm_transcribe_supported(flm_model* model);
+
+/* Transcribe an encoded audio file (WAV, FLAC, MP3, Ogg) with a model for which flm_transcribe_supported is 1.
+ * language: a name or ISO 639-1 code, NULL or "" to detect. context: optional hot words. Buffer rule for text.
+ * chunk_ms > 0 runs the model the way it runs live: the audio is fed in steps of chunk_ms and on_text gets each
+ * piece of text once it can no longer change; 0 transcribes the clip in one go and on_text gets the text at the end. */
+FLMAPI int flm_transcribe(flm_model* model, const uint8_t* audio, int audio_bytes, const char* language, const char* context,
+                          int chunk_ms, flm_text_callback on_text, flm_cancel_callback is_cancelled, void* user,
+                          char* text, int* count);
+
+/* Whisper is a separate engine with its own handle. model_info_json is its model_list.json entry. */
+FLMAPI int flm_whisper_load(const char* model_path, const char* model_info_json, flm_whisper** out);
+FLMAPI void flm_whisper_free(flm_whisper* whisper);
+
+/* Transcribe an encoded audio file. language: ISO 639-1 code, NULL or "" to detect. prompt: optional text the
+ * transcript continues from. timestamps non-zero keeps the <|t.tt|> time marks in the text. Buffer rule for text. */
+FLMAPI int flm_whisper_transcribe(flm_whisper* whisper, const uint8_t* audio, int audio_bytes, const char* language,
+                                  const char* prompt, int timestamps, char* text, int* count);
 
 /* ---- context ------------------------------------------------------------------------------- */
 

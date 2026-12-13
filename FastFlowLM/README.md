@@ -9,7 +9,7 @@ What it gives a caller:
 - **Speech recognition**: `flm_whisper_*` for Whisper models, `flm_transcribe` for models that transcribe speech themselves, whole clip or in steps with the text reported as it becomes final.
 - **Raw tokens**: `flm_tokenize`, `flm_prefill` for callers that format prompts themselves (text only).
 
-The shim is built against one FastFlowLM commit and ships in the same backend package as that commit's engine DLLs. They must not be mixed: the engine DLLs are prebuilt against FastFlowLM's `causal_lm` class, and a shim from another commit crashes on the first decode.
+The shim is built against one FastFlowLM commit. It ships inside the `TensorStack.FastFlowLM` NuGet package, which installs that version of FastFlowLM and adds the shim to it. A shim and engine DLLs from different versions must not be mixed: the engine DLLs are prebuilt against FastFlowLM's `causal_lm` class, and a shim from another commit crashes on the first decode.
 
 ## Files
 
